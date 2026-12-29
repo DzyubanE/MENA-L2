@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Duplicate Highligher Team B BETA
 // @namespace    http://tampermonkey.net/
-// @version      1.5.0
+// @version      1.6.0
 // @updateURL    https://github.com/DzyubanE/MENA-L2/raw/refs/heads/main/mena-highlighter.user.js
 // @downloadURL  https://github.com/DzyubanE/MENA-L2/raw/refs/heads/main/mena-highlighter.user.js
 // @description  Подсветка дублей, бейджи, кнопки копирования
@@ -137,7 +137,7 @@
 
   let highlightEnabled = true;
 
-  // ── Предыдущий статус для Closed / Closed (M) ──────────────────────────
+  // ── Предыдущий статус для любого External status ──────────────────────────
 
   (function initPrevStatusTooltip() {
     if (document.getElementById('b-prevstatus-style')) return;
@@ -185,8 +185,9 @@
     tt.id = 'b-prevstatus-tt';
     document.body.appendChild(tt);
 
-    const PREV_STATUS_TRIGGERS = new Set(['closed (m)', 'closed']);
-    const cache = new Map(); // ticketId -> Promise<{status, date} | null>
+    const SHOW_DELAY = 200; // мс: не слать запрос на каждую строку, когда курсор проводят по колонке
+    const cache = new Map(); // ticketId|текущий статус -> Promise<{status, date} | null>
+    const norm  = s => (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
 
     function place(x, y) {
       const m = 14, tw = tt.offsetWidth || 200, th = tt.offsetHeight || 50;
@@ -197,8 +198,9 @@
 
     function render(html) { tt.innerHTML = html; }
 
-    function fetchHistory(ticketId) {
-      if (cache.has(ticketId)) return cache.get(ticketId);
+    function fetchHistory(ticketId, statusText) {
+      const key = `${ticketId}|${statusText}`;
+      if (cache.has(key)) return cache.get(key);
       const p = fetch('/admin/backoffice/paymentsupporthistory', {
         method: 'POST',
         headers: {
@@ -212,18 +214,22 @@
         .then(r => r.json())
         .then(json => {
           const list = Array.isArray(json?.data) ? json.data : [];
-          const idx = list.findIndex(r => PREV_STATUS_TRIGGERS.has((r.nameExternalStatus || '').trim().toLowerCase()));
-          if (idx === -1 || idx + 1 >= list.length) return null;
-          const prev = list[idx + 1];
+          const idx = list.findIndex(r => norm(r.nameExternalStatus) === statusText);
+          if (idx === -1) return null;
+          // Правки без смены статуса пропускаем: нужен последний отличающийся статус
+          const prev = list.slice(idx + 1).find(r => norm(r.nameExternalStatus) !== statusText);
+          if (!prev) return null;
           return { status: prev.nameExternalStatus || '—', date: prev.dateEdit || '' };
         })
         .catch(() => null);
-      cache.set(ticketId, p);
+      cache.set(key, p);
       return p;
     }
 
-    let hideTimer     = null;
-    let currentTicket = null;
+    let hideTimer  = null;
+    let showTimer  = null;
+    let currentKey = null;
+    let mouseX = 0, mouseY = 0;
 
     document.addEventListener('mouseover', e => {
       const td = e.target.closest('td');
@@ -237,38 +243,53 @@
       const ticketIdx = tHeaders.findIndex(h => h.innerText.trim().toLowerCase().includes('ticket id'));
       if (statusIdx === -1 || ticketIdx === -1 || td.cellIndex !== statusIdx) return;
 
-      const statusText = (td.querySelector('span')?.innerText || td.innerText || '').trim().toLowerCase();
-      if (!PREV_STATUS_TRIGGERS.has(statusText)) return;
+      const statusText = norm(td.querySelector('span')?.innerText || td.innerText);
+      if (!statusText) return;
 
       const ticketCell = row.querySelectorAll('td')[ticketIdx];
       const ticketId    = (ticketCell?.querySelector('span')?.innerText || ticketCell?.innerText || '').trim();
       if (!ticketId) return;
 
       clearTimeout(hideTimer);
-      currentTicket = ticketId;
+      const key = `${ticketId}|${statusText}`;
+      if (currentKey === key) return;
+      currentKey = key;
+      mouseX = e.clientX;
+      mouseY = e.clientY;
 
-      render(`<div class="b-pst-label">Предыдущий статус</div><div class="b-pst-value">Загрузка…</div>`);
-      tt.classList.add('show');
-      place(e.clientX, e.clientY);
+      clearTimeout(showTimer);
+      tt.classList.remove('show');
+      showTimer = setTimeout(() => {
+        render(`<div class="b-pst-label">Предыдущий статус</div><div class="b-pst-value">Загрузка…</div>`);
+        tt.classList.add('show');
+        place(mouseX, mouseY);
 
-      fetchHistory(ticketId).then(result => {
-        if (currentTicket !== ticketId) return;
-        render(
-          result
-            ? `<div class="b-pst-label">Предыдущий статус</div><div class="b-pst-value">${result.status}</div>${result.date ? `<div class="b-pst-date">${result.date}</div>` : ''}`
-            : `<div class="b-pst-label">Предыдущий статус</div><div class="b-pst-value">Не найдено</div>`
-        );
-        place(e.clientX, e.clientY);
-      });
+        fetchHistory(ticketId, statusText).then(result => {
+          if (currentKey !== key) return;
+          render(
+            result
+              ? `<div class="b-pst-label">Предыдущий статус</div><div class="b-pst-value">${result.status}</div>${result.date ? `<div class="b-pst-date">${result.date}</div>` : ''}`
+              : `<div class="b-pst-label">Предыдущий статус</div><div class="b-pst-value">Не найдено</div>`
+          );
+          place(mouseX, mouseY);
+        });
+      }, SHOW_DELAY);
     });
 
     document.addEventListener('mousemove', e => {
-      if (tt.classList.contains('show')) place(e.clientX, e.clientY);
+      mouseX = e.clientX;
+      mouseY = e.clientY;
+      if (tt.classList.contains('show')) place(mouseX, mouseY);
     });
 
     document.addEventListener('mouseout', e => {
       if (!e.target.closest('td')) return;
-      hideTimer = setTimeout(() => { tt.classList.remove('show'); currentTicket = null; }, 150);
+      clearTimeout(hideTimer);
+      hideTimer = setTimeout(() => {
+        clearTimeout(showTimer);
+        tt.classList.remove('show');
+        currentKey = null;
+      }, 150);
     });
   })();
 
